@@ -164,8 +164,10 @@ def load_visit(path):
     """
     Raw visit — bisa 2 format:
     1. Pivot: kolom SDO | C0125 | C0225 | ... (format Sheet3 di template)
+       Pola: 5 karakter, C + 2 digit cycle + 2 digit tahun, cycle 01-12
     2. Raw: kolom SDO Name, Year, Cycle, count
     """
+    import re
     print("  [Visit] Membaca...")
     if path.lower().endswith(".csv"):
         with open(path, "r", encoding="utf-8", errors="ignore") as f:
@@ -174,35 +176,46 @@ def load_visit(path):
         df = pd.read_csv(path, sep=sep, low_memory=False)
     else:
         df = pd.read_excel(path, engine="openpyxl")
-    df.columns = df.columns.str.strip()
+    df.columns = [str(c).strip() for c in df.columns]
 
-    # Deteksi format pivot (kolom seperti C0125, C0225, ...)
-    cycle_cols = [c for c in df.columns if len(str(c)) == 5 and str(c)[:2] == "C0" or
-                  (len(str(c)) == 5 and str(c)[0] == "C" and str(c)[1:3].isdigit())]
-    pivot_cols = [c for c in df.columns if isinstance(c, str) and len(c) == 5 and c[0]=="C" and c[1:3].isdigit() and c[3:5].isdigit()]
+    sdo_col = df.columns[0]
 
-    sdo_col = df.columns[0]  # kolom pertama biasanya SDO
+    # Deteksi pivot: kolom pola C0125, C0225, ..., C1225 (cycle 01-12, tahun 2 digit)
+    pivot_pat = re.compile(r'^C(0[1-9]|1[0-2])(\d{2})$')
+    pivot_cols = [c for c in df.columns if isinstance(c, str) and pivot_pat.match(c)]
 
     if pivot_cols:
         # Format pivot: melt jadi long
         df[sdo_col] = df[sdo_col].astype(str).str.strip().str.upper()
-        df_melt = df[[sdo_col] + pivot_cols].melt(id_vars=sdo_col, var_name="DummyCycle", value_name="visit")
-        # DummyCycle: C0125 → Year=2025, Cycle=C01
-        df_melt["Year"]  = ("20" + df_melt["DummyCycle"].str[3:5]).astype(int)
-        df_melt["Cycle"] = df_melt["DummyCycle"].str[:3]  # C01
+        df_melt = df[[sdo_col] + pivot_cols].melt(
+            id_vars=sdo_col, var_name="ColCode", value_name="visit"
+        )
+        # ColCode: C0125 → Cycle=C01, Year=2025
+        df_melt["Cycle"] = df_melt["ColCode"].str[:3]          # C01
+        df_melt["Year"]  = ("20" + df_melt["ColCode"].str[3:5]).astype(int)  # 2025
         df_melt["SDO Name"] = df_melt[sdo_col]
+        df_melt["visit"] = pd.to_numeric(df_melt["visit"], errors="coerce").fillna(0)
         result = df_melt.groupby(["SDO Name", "Year", "Cycle"])["visit"].sum().reset_index()
+        print(f"  [Visit] Format pivot terdeteksi ({len(pivot_cols)} kolom cycle)")
     else:
-        # Format raw
-        sdo_c   = next((c for c in df.columns if "SDO" in c.upper()), df.columns[0])
-        yr_c    = next((c for c in df.columns if "YEAR" in c.upper() or "TAHUN" in c.upper()), None)
-        cyc_c   = next((c for c in df.columns if "CYCLE" in c.upper()), None)
-        cnt_c   = next((c for c in df.columns if "VISIT" in c.upper() or "COUNT" in c.upper()), None)
+        # Format raw: cari kolom SDO, Year, Cycle, Visit
+        sdo_c = next((c for c in df.columns if "SDO" in c.upper()), sdo_col)
+        yr_c  = next((c for c in df.columns if c.upper() in ("YEAR", "TAHUN")), None)
+        cyc_c = next((c for c in df.columns if "CYCLE" in c.upper()), None)
+        cnt_c = next((c for c in df.columns if "VISIT" in c.upper() or "COUNT" in c.upper()), None)
+
+        missing = [name for name, col in [("Year/Tahun", yr_c), ("Cycle", cyc_c), ("Visit/Count", cnt_c)] if col is None]
+        if missing:
+            print(f"  [Visit] ⚠️  Kolom tidak ditemukan: {', '.join(missing)}")
+            print(f"  [Visit] Kolom tersedia: {list(df.columns)}")
+            return pd.DataFrame(columns=["SDO Name", "Year", "Cycle", "visit"])
+
         df["SDO Name"] = df[sdo_c].astype(str).str.strip().str.upper()
-        df["Year"]  = pd.to_numeric(df[yr_c], errors="coerce").fillna(0).astype(int)
-        df["Cycle"] = df[cyc_c].astype(str).str.strip()
-        df["visit"] = pd.to_numeric(df[cnt_c], errors="coerce").fillna(0)
+        df["Year"]     = pd.to_numeric(df[yr_c], errors="coerce").fillna(0).astype(int)
+        df["Cycle"]    = df[cyc_c].astype(str).str.strip()
+        df["visit"]    = pd.to_numeric(df[cnt_c], errors="coerce").fillna(0)
         result = df.groupby(["SDO Name", "Year", "Cycle"])["visit"].sum().reset_index()
+        print(f"  [Visit] Format raw terdeteksi")
 
     print(f"  [Visit] {len(result):,} baris agregat")
     return result
@@ -275,170 +288,229 @@ def write_sheet(wb, sdo_name, df_sellin, df_noo, df_visit, sdo_info_df, last_cyc
         sheet_name = f"{sheet_name[:28]}_{sheet_idx}"
     ws = wb.create_sheet(title=sheet_name)
 
-    NY = len(YEARS_VALUE)  # 4 tahun
-    # Kolom layout:
-    # A(1)=spacer, B(2)=label, C(3)=Y1, D(4)=Y2, E(5)=Y3, F(6)=Y4
-    COL_LBL  = 2
-    COL_START = 3  # kolom tahun pertama
-    COL_END   = COL_START + NY - 1
+    # ── Layout kolom ───────────────────────────────────────────────────────────
+    # Kiri  : VALUE & NOO   → B(2) SDO Name | C(3) Cycle | D-G tahun | H Grand Total
+    # Kanan : BA & VISIT    → I(9) SDO Name | J(10) Cycle | K-N tahun | O Grand Total
+    # kolom: B=2 C=3 D=4 E=5 F=6 G=7 H=8 | (gap) | I=9 J=10 K=11 L=12 M=13 N=14 O=15
+    #        SDO  Cycle  Y1  Y2  Y3  Y4  GT              SDO  Cycle  Y1   Y2   Y3   Y4  GT
 
-    # ── Row 1-6: Info SDO ──────────────────────────────────────────────────────
+    L_SDO   = 2   # kolom SDO Name (kiri)
+    L_CYC   = 3   # kolom Cycle (kiri)
+    L_YR1   = 4   # kolom tahun pertama (kiri)
+    L_GT    = L_YR1 + len(YEARS_VALUE)   # = 8, Grand Total kiri
+
+    R_SDO   = 9   # kolom SDO Name (kanan)
+    R_CYC   = 10
+    R_YR1   = 11
+    R_GT    = R_YR1 + len(YEARS_VALUE)   # = 15, Grand Total kanan
+
+    C_SECT_GREY = "D9D9D9"   # warna label section sesuai permintaan
+    C_HDR_DARK  = "595959"   # abu gelap untuk header tahun
+    C_WHITE     = "FFFFFF"
+
+    # ── Row 1-7: Info SDO ──────────────────────────────────────────────────────
     info_rows = [
         ("Nama SDO",      info["name"]),
         ("RSM",           info["rsm"]),
         ("ASM",           info["asm"]),
         ("SPV",           info["spv"]),
-        ("Area",          info["area"]),
-        ("Coverage Area", info["coverage"]),
+        ("AREA",          info["area"]),
+        ("COVERAGE AREA", info["coverage"]),
     ]
     for r, (lbl, val) in enumerate(info_rows, start=1):
-        c_lbl = ws.cell(row=r, column=COL_LBL, value=lbl)
-        c_lbl.font = _font(bold=True); c_lbl.fill = _fill(C_INFO_LBL)
-        c_lbl.border = _border()
-        c_lbl.alignment = Alignment(horizontal="left")
-        c_val = ws.cell(row=r, column=COL_START, value=val)
-        c_val.font = _font(); c_val.border = _border()
-        # Merge kolom nilai supaya lebar
-        ws.merge_cells(start_row=r, start_column=COL_START,
-                       end_row=r, end_column=COL_END)
+        cl = ws.cell(row=r, column=L_SDO, value=lbl)
+        cl.font = _font(bold=True); cl.fill = _fill(C_INFO_LBL)
+        cl.border = _border(); cl.alignment = Alignment(horizontal="left")
+        cv = ws.cell(row=r, column=L_CYC, value=val)
+        cv.font = _font(); cv.border = _border()
+        ws.merge_cells(start_row=r, start_column=L_CYC, end_row=r, end_column=L_GT)
 
-    # ── Helper: tulis blok section (VALUE / BUYING ACCOUNT / NOO / VISIT) ─────
-    def write_block(start_row, section_label, pv, avg_val, fmt, last_cycle_n, is_int=False):
+    # ── Helper: tulis 1 blok (kiri atau kanan) ────────────────────────────────
+    def write_block(start_row, section_label, pv, avg_val, fmt,
+                    col_sdo, col_cyc, col_yr1, col_gt):
         """
-        Tulis 1 blok: header tahun + C01-C12 + Grand Total + Average + % Growth + YTD + % Growth YTD
-        Return: row setelah blok ini
+        Tulis blok mulai start_row di kolom yang ditentukan.
+        Struktur:  section label (merge col_sdo:col_gt)
+                   header: SDO Name | Cycle | Y1 | Y2 | Y3 | Y4 | Grand Total
+                   data C01-C12
+                   Grand Total row
+                   YTD | Growth | Avg | Growth (summary rows, hanya col_cyc:col_gt)
+        Return: row setelah blok selesai
         """
-        R = start_row
+        R     = start_row
+        years = YEARS_VALUE
+        NY    = len(years)
 
-        # Section label (merge span B-F)
-        c = ws.cell(row=R, column=COL_LBL, value=section_label)
-        sh(c, bg=C_SECTION, size=11)
-        ws.merge_cells(start_row=R, start_column=COL_LBL,
-                       end_row=R, end_column=COL_END)
+        # --- Section label ---
+        c = ws.cell(row=R, column=col_sdo, value=section_label)
+        c.font      = _font(bold=True, size=11, color="000000")
+        c.fill      = _fill(C_SECT_GREY)
+        c.alignment = Alignment(horizontal="center", vertical="center")
+        c.border    = _border()
+        ws.merge_cells(start_row=R, start_column=col_sdo, end_row=R, end_column=col_gt)
         R += 1
 
-        # Header tahun
-        c = ws.cell(row=R, column=COL_LBL, value="Cycle")
-        sh(c)
-        for ci, yr in enumerate(YEARS_VALUE, start=COL_START):
-            sh(ws.cell(row=R, column=ci, value=yr))
-        R += 1
+        # --- Header row: SDO Name | Cycle | tahun... | Grand Total ---
+        for col, val in [(col_sdo, "SDO Name"), (col_cyc, "Cycle")]:
+            sh(ws.cell(row=R, column=col, value=val), bg=C_HDR_DARK)
+        for ci, yr in enumerate(years, start=col_yr1):
+            sh(ws.cell(row=R, column=ci, value=yr), bg=C_HDR_DARK)
+        sh(ws.cell(row=R, column=col_gt, value="Grand Total"), bg=C_HDR_DARK)
+        HDR_ROW = R; R += 1
 
+        # --- Data C01-C12 ---
         DATA_START = R
-        # Data C01-C12
-        for m_idx, cycle in enumerate(CYCLES):
-            c = ws.cell(row=R, column=COL_LBL, value=cycle)
+        for cycle in CYCLES:
+            ws.cell(row=R, column=col_sdo, value=sdo_name).border = _border()
+            c = ws.cell(row=R, column=col_cyc, value=cycle)
             sl(c, bg=C_LABEL)
-            for ci, yr in enumerate(YEARS_VALUE, start=COL_START):
+            for ci, yr in enumerate(years, start=col_yr1):
                 val = float(pv[yr].get(cycle, 0)) if yr in pv.columns else 0.0
-                cell = ws.cell(row=R, column=ci, value=val)
-                sv(cell, fmt=fmt)
+                sv(ws.cell(row=R, column=ci, value=val), fmt=fmt)
+            # Grand Total kolom per baris = sum semua tahun di baris itu
+            cols_yr = [get_column_letter(col_yr1 + i) for i in range(NY)]
+            gt_formula = "=" + "+".join(f"{cl}{R}" for cl in cols_yr)
+            sc(ws.cell(row=R, column=col_gt, value=gt_formula), C_GRAND, fmt=fmt)
             R += 1
+        DATA_END = R - 1
 
-        DATA_END = R - 1  # = DATA_START + 11
-
-        # Grand Total
-        c = ws.cell(row=R, column=COL_LBL, value="Grand Total")
-        sl(c, bold=True, bg=C_GRAND)
-        c.fill = _fill(C_GRAND)
-        for ci in range(COL_START, COL_END + 1):
+        # --- Grand Total row ---
+        c = ws.cell(row=R, column=col_sdo, value=f"{sdo_name} Total")
+        c.font = _font(bold=True); c.fill = _fill(C_GRAND); c.border = _border()
+        ws.cell(row=R, column=col_cyc).border = _border()
+        ws.cell(row=R, column=col_cyc).fill   = _fill(C_GRAND)
+        for ci in range(col_yr1, col_gt + 1):
             cl  = get_column_letter(ci)
-            cel = ws.cell(row=R, column=ci,
-                          value=f"=SUM({cl}{DATA_START}:{cl}{DATA_END})")
+            cel = ws.cell(row=R, column=ci, value=f"=SUM({cl}{DATA_START}:{cl}{DATA_END})")
             sc(cel, C_GRAND, bold=True, fmt=fmt)
         GT_ROW = R; R += 1
 
-        # Average
-        c = ws.cell(row=R, column=COL_LBL, value="Average")
-        sl(c, bg=C_AVG); c.fill = _fill(C_AVG)
-        for ci, yr in enumerate(YEARS_VALUE, start=COL_START):
-            cl  = get_column_letter(ci)
-            if yr == 2026:
-                val = f'=IFERROR(AVERAGEIF({cl}{DATA_START}:{cl}{DATA_END},">0"),0)'
-            else:
-                val = avg_val.get(yr, 0.0) or 0.0
-            cel = ws.cell(row=R, column=ci, value=val)
-            sc(cel, C_AVG, fmt=fmt)
-        AVG_ROW = R; R += 1
-
-        # % Growth (dari Average)
-        c = ws.cell(row=R, column=COL_LBL, value="% Growth")
-        sl(c, bg=C_GROWTH); c.fill = _fill(C_GROWTH)
-        for ci in range(COL_START, COL_END + 1):
-            cl   = get_column_letter(ci)
-            prev = get_column_letter(ci - 1)
-            val  = 0 if ci == COL_START else \
-                   f"=IFERROR(({cl}{AVG_ROW}-{prev}{AVG_ROW})/{prev}{AVG_ROW},0)"
-            cel  = ws.cell(row=R, column=ci, value=val)
-            sc(cel, C_GROWTH, fmt=FMT_PCT)
+        # --- 1 baris kosong pemisah ---
         R += 1
+
+        # --- Summary rows (col_cyc dan col_yr1:col_gt) ---
+        ytd_lbl = f"YTD (s/d C{str(last_cycle_n).zfill(2)})"
+
+        def summary_row(label, bg, values_fn, pct=False):
+            nonlocal R
+            ws.cell(row=R, column=col_sdo).border = _border()
+            c = ws.cell(row=R, column=col_cyc, value=label)
+            sl(c, bg=bg); c.fill = _fill(bg)
+            for ci in range(col_yr1, col_gt + 1):
+                cel = ws.cell(row=R, column=ci, value=values_fn(ci))
+                sc(cel, bg, fmt=FMT_PCT if pct else fmt)
+            # Grand Total kolom summary = kosong (tidak dijumlah)
+            ws.cell(row=R, column=col_gt).value = None
+            R += 1
 
         # YTD
-        ytd_lbl = f"YTD (s/d C{str(last_cycle_n).zfill(2)})"
-        c = ws.cell(row=R, column=COL_LBL, value=ytd_lbl)
-        sl(c, bg=C_YTD); c.fill = _fill(C_YTD)
-        for ci in range(COL_START, COL_END + 1):
-            cl  = get_column_letter(ci)
-            cel = ws.cell(row=R, column=ci,
-                          value=f"=SUM({cl}{DATA_START}:{cl}{DATA_START+last_cycle_n-1})")
-            sc(cel, C_YTD, fmt=fmt)
-        YTD_ROW = R; R += 1
+        def ytd_val(ci):
+            if ci == col_gt: return None
+            cl = get_column_letter(ci)
+            return f"=SUM({cl}{DATA_START}:{cl}{DATA_START+last_cycle_n-1})"
+        summary_row(ytd_lbl, C_YTD, ytd_val)
+        YTD_ROW = R - 1
 
-        # % Growth YTD
-        c = ws.cell(row=R, column=COL_LBL, value="% Growth YTD")
-        sl(c, bg=C_GROWTH); c.fill = _fill(C_GROWTH)
-        for ci in range(COL_START, COL_END + 1):
-            cl   = get_column_letter(ci)
-            prev = get_column_letter(ci - 1)
-            val  = 0 if ci == COL_START else \
-                   f"=IFERROR(({cl}{YTD_ROW}-{prev}{YTD_ROW})/{prev}{YTD_ROW},0)"
-            cel  = ws.cell(row=R, column=ci, value=val)
-            sc(cel, C_GROWTH, fmt=FMT_PCT)
-        R += 1
+        # Growth YTD
+        def growytd_val(ci):
+            if ci == col_gt or ci == col_yr1: return 0
+            cl = get_column_letter(ci); prev = get_column_letter(ci-1)
+            return f"=IFERROR(({cl}{YTD_ROW}-{prev}{YTD_ROW})/{prev}{YTD_ROW},0)"
+        summary_row("GROWTH", C_GROWTH, growytd_val, pct=True)
 
-        return R  # row berikutnya (baris kosong separator)
+        # Average
+        def avg_val_fn(ci):
+            if ci == col_gt: return None
+            yr = years[ci - col_yr1] if col_yr1 <= ci < col_yr1 + NY else None
+            if yr is None: return None
+            if yr == 2026:
+                cl = get_column_letter(ci)
+                return f'=IFERROR(AVERAGEIF({cl}{DATA_START}:{cl}{DATA_END},">0"),0)'
+            return avg_val.get(yr, 0.0) or 0.0
+        summary_row("AVG", C_AVG, avg_val_fn)
+        AVG_ROW = R - 1
 
-    current_row = 8  # mulai setelah info rows + 1 baris kosong
+        # Growth (dari Avg)
+        def growavg_val(ci):
+            if ci == col_gt or ci == col_yr1: return 0
+            cl = get_column_letter(ci); prev = get_column_letter(ci-1)
+            return f"=IFERROR(({cl}{AVG_ROW}-{prev}{AVG_ROW})/{prev}{AVG_ROW},0)"
+        summary_row("GROWTH", C_GROWTH, growavg_val, pct=True)
 
-    # ── BLOCK 1: VALUE ─────────────────────────────────────────────────────────
-    df_s = df_sellin[df_sellin["SDO Name"] == sdo_up].copy()
+        # Yearly growth (Grand Total YoY)
+        def yearly_val(ci):
+            if ci == col_gt or ci == col_yr1: return 0 if ci == col_yr1 else None
+            cl = get_column_letter(ci); prev = get_column_letter(ci-1)
+            return f"=IFERROR(({cl}{GT_ROW}-{prev}{GT_ROW})/{prev}{GT_ROW},0)"
+        summary_row("YEARLY GROWTH", C_GROWTH, yearly_val, pct=True)
+
+        return R  # baris berikutnya
+
+    # ── Siapkan data ───────────────────────────────────────────────────────────
+    df_s    = df_sellin[df_sellin["SDO Name"] == sdo_up].copy()
     pv_val  = make_pivot(df_s, "Total (with VAT)")
     avg_val = calc_avg(pv_val, last_cycle_n)
-    current_row = write_block(current_row, "VALUE (Total with VAT)", pv_val, avg_val,
-                              FMT_CURRENCY, last_cycle_n)
 
-    current_row += 1  # separator
-
-    # ── BLOCK 2: BUYING ACCOUNT ────────────────────────────────────────────────
     df_ba   = df_s.groupby(["Cycle", "Year"])["Customer Name"].nunique().reset_index()
     df_ba   = df_ba.rename(columns={"Customer Name": "ba"})
     pv_ba   = make_pivot(df_ba, "ba")
     avg_ba  = calc_avg(pv_ba, last_cycle_n)
-    current_row = write_block(current_row, "BUYING ACCOUNT (Jumlah Customer)", pv_ba, avg_ba,
-                              FMT_INT, last_cycle_n, is_int=True)
 
-    current_row += 1  # separator
-
-    # ── BLOCK 3: NOO ───────────────────────────────────────────────────────────
     df_n    = df_noo[df_noo["SDO Name"] == sdo_up].copy()
     pv_noo  = make_pivot(df_n, "noo")
     avg_noo = calc_avg(pv_noo, last_cycle_n)
-    current_row = write_block(current_row, "NOO (New Outlet Opening)", pv_noo, avg_noo,
-                              FMT_INT, last_cycle_n, is_int=True)
 
-    current_row += 1  # separator
-
-    # ── BLOCK 4: VISIT ─────────────────────────────────────────────────────────
     df_v    = df_visit[df_visit["SDO Name"] == sdo_up].copy()
     pv_vis  = make_pivot(df_v, "visit")
     avg_vis = calc_avg(pv_vis, last_cycle_n)
-    current_row = write_block(current_row, "VISIT (Jumlah Kunjungan)", pv_vis, avg_vis,
-                              FMT_INT, last_cycle_n, is_int=True)
+
+    # ── Tulis blok ─────────────────────────────────────────────────────────────
+    START_ROW = 10  # baris pertama blok (setelah info SDO + 2 baris kosong)
+
+    # Kiri: VALUE mulai row 10
+    row_after_val = write_block(START_ROW, "VALUE", pv_val, avg_val, FMT_CURRENCY,
+                                L_SDO, L_CYC, L_YR1, L_GT)
+
+    # Kanan: BUYING ACCOUNT mulai row 10 (sejajar VALUE)
+    row_after_ba  = write_block(START_ROW, "BUYING ACCOUNT", pv_ba, avg_ba, FMT_INT,
+                                R_SDO, R_CYC, R_YR1, R_GT)
+
+    # Baris mulai NOO & VISIT = max dari keduanya + 1 baris kosong
+    noo_start = max(row_after_val, row_after_ba) + 1
+
+    # Kiri: NOO
+    write_block(noo_start, "NOO", pv_noo, avg_noo, FMT_INT,
+                L_SDO, L_CYC, L_YR1, L_GT)
+
+    # Kanan: VISIT
+    write_block(noo_start, "VISIT", pv_vis, avg_vis, FMT_INT,
+                R_SDO, R_CYC, R_YR1, R_GT)
 
     # ── Column widths & freeze ─────────────────────────────────────────────────
-    for col, w in {1: 3, 2: 22, 3: 16, 4: 16, 5: 16, 6: 16}.items():
+    col_widths = {
+        1: 2,    # A spacer
+        2: 20,   # B SDO Name kiri
+        3: 7,    # C Cycle
+        4: 14, 5: 14, 6: 14, 7: 14,  # D-G tahun
+        8: 14,   # H Grand Total kiri
+        9: 2,    # I spacer/gap
+        10: 20,  # J SDO Name kanan -- NOTE: karena R_SDO=9 sekarang geser
+    }
+    # Sesuaikan dengan posisi aktual kolom
+    widths = {
+        1: 2,    # A
+        2: 20,   # B (L_SDO)
+        3: 7,    # C (L_CYC)
+        4: 14, 5: 14, 6: 14, 7: 14,   # D-G (tahun)
+        8: 14,   # H (L_GT)
+        9: 20,   # I (R_SDO)
+        10: 7,   # J (R_CYC)
+        11: 14, 12: 14, 13: 14, 14: 14,  # K-N (tahun)
+        15: 14,  # O (R_GT)
+    }
+    for col, w in widths.items():
         ws.column_dimensions[get_column_letter(col)].width = w
-    ws.freeze_panes = f"{get_column_letter(COL_START)}{10}"
+    ws.freeze_panes = f"D{START_ROW + 2}"
 
     return sdo_name
 
