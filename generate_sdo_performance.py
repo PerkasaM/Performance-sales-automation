@@ -329,7 +329,7 @@ def write_sheet(wb, sdo_name, df_sellin, df_noo, df_visit, sdo_info_df, last_cyc
 
     # ── Helper: tulis 1 blok (kiri atau kanan) ────────────────────────────────
     def write_block(start_row, section_label, pv, avg_val, fmt,
-                    col_cyc, col_yr1, col_gt):
+                    col_cyc, col_yr1, col_gt, show_summary=True):
         """
         Tulis blok mulai start_row di kolom yang ditentukan.
         Struktur:  section label (merge col_cyc:col_gt)
@@ -385,6 +385,9 @@ def write_sheet(wb, sdo_name, df_sellin, df_noo, df_visit, sdo_info_df, last_cyc
 
         # --- 1 baris kosong pemisah ---
         R += 1
+
+        if not show_summary:
+            return R
 
         # --- Summary rows ---
         ytd_lbl = f"YTD (s/d C{str(last_cycle_n).zfill(2)})"
@@ -472,10 +475,10 @@ def write_sheet(wb, sdo_name, df_sellin, df_noo, df_visit, sdo_info_df, last_cyc
     noo_start = max(row_after_val, row_after_ba) + 1
 
     write_block(noo_start, "NOO", pv_noo, avg_noo, FMT_INT,
-                L_CYC, L_YR1, L_GT)
+                L_CYC, L_YR1, L_GT, show_summary=False)
 
     write_block(noo_start, "VISIT", pv_vis, avg_vis, FMT_INT,
-                R_CYC, R_YR1, R_GT)
+                R_CYC, R_YR1, R_GT, show_summary=False)
 
     # ── Column widths & freeze ─────────────────────────────────────────────────
     # Layout: A=spacer | B=Cycle | C-F=tahun | G=GT | H=gap | I=Cycle | J-M=tahun | N=GT
